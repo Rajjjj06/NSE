@@ -74,6 +74,7 @@ export async function GET() {
     }
 
     // Step 3: Fetch from the NSE API endpoint
+    // Using: https://www.nseindia.com/api/snapshot-capital-market-largedeal
     const response = await fetch('https://www.nseindia.com/api/snapshot-capital-market-largedeal', {
       headers: {
         'Accept': 'application/json, text/plain, */*',

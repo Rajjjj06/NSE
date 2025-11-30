@@ -1,6 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
+import { signInWithPopup, signOut, onAuthStateChanged, User } from "firebase/auth";
+import { auth, googleProvider } from "@/lib/firebase-client";
 
 interface Column {
   name: string;
@@ -79,13 +81,76 @@ const columns: Column[] = [
 ];
 
 export default function Home() {
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [authLoading, setAuthLoading] = useState(false);
   const [data, setData] = useState<BulkDeal[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [allData, setAllData] = useState<BulkDeal[]>([]);
+  const [dataLoading, setDataLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [selectedClients, setSelectedClients] = useState<string[]>([]);
+  const [availableClients, setAvailableClients] = useState<string[]>([]);
+  const [savingPreferences, setSavingPreferences] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  // Check auth state
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setUser(user);
+      setLoading(false);
+      
+      if (user) {
+        // Get user preferences
+        try {
+          const idToken = await user.getIdToken();
+          const response = await fetch('/api/user/preferences', {
+            headers: {
+              'Authorization': `Bearer ${idToken}`,
+            },
+          });
+          
+          if (response.ok) {
+            const prefs = await response.json();
+            setSelectedClients(prefs.selectedClients || []);
+          }
+        } catch (err) {
+          console.error('Error loading preferences:', err);
+        }
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  const handleSignIn = async () => {
+    setAuthLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      console.error('Sign in error:', err);
+      setError('Failed to sign in');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await signOut(auth);
+      setData([]);
+      setAllData([]);
+      setSelectedClients([]);
+      setAvailableClients([]);
+    } catch (err) {
+      console.error('Sign out error:', err);
+    }
+  };
 
   const fetchData = async () => {
-    setLoading(true);
+    if (!user) return;
+    
+    setDataLoading(true);
     setError(null);
     
     try {
@@ -97,20 +162,16 @@ export default function Home() {
 
       const result = await response.json();
       
-      // Extract all bulk deals from the response - the data is in BULK_DEALS_DATA
       let rawData: any[] = [];
       
-      // The API returns: { "as_on_date": "...", "BULK_DEALS_DATA": [...], "BULK_DEALS": "140", ... }
       if (result.BULK_DEALS_DATA && Array.isArray(result.BULK_DEALS_DATA)) {
         rawData = result.BULK_DEALS_DATA;
       } else if (Array.isArray(result)) {
         rawData = result;
       } else {
-        // Fallback: look for any array with bulk deal structure
         for (const key in result) {
           if (Array.isArray(result[key]) && result[key].length > 0) {
             const firstItem = result[key][0];
-            // Check if it looks like bulk deal data
             if (firstItem && typeof firstItem === 'object' && 'symbol' in firstItem && 'buySell' in firstItem) {
               rawData = result[key];
               break;
@@ -119,7 +180,6 @@ export default function Home() {
         }
       }
       
-      // Transform the data to match our interface
       const transformedData: BulkDeal[] = rawData.map((item: any) => ({
         date: item.date || item.DATE || '',
         symbol: item.symbol || item.SYMBOL || '',
@@ -131,12 +191,116 @@ export default function Home() {
         remarks: item.remarks || item.REMARKS || ''
       }));
 
-      setData(transformedData);
+      setAllData(transformedData);
+      
+      // Extract unique client names
+      const clients = [...new Set(transformedData.map(item => item.clientName).filter(Boolean))].sort();
+      setAvailableClients(clients);
+      
+      // Apply selected clients filter
+      applyClientFilter(transformedData, selectedClients);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'An error occurred');
       console.error('Error fetching data:', err);
     } finally {
-      setLoading(false);
+      setDataLoading(false);
+    }
+  };
+
+  const applyClientFilter = (dataToFilter: BulkDeal[], clients: string[]) => {
+    if (clients.length === 0) {
+      setData(dataToFilter);
+    } else {
+      setData(dataToFilter.filter(item => clients.includes(item.clientName)));
+    }
+  };
+
+  const handleClientToggle = async (clientName: string) => {
+    const newSelected = selectedClients.includes(clientName)
+      ? selectedClients.filter(c => c !== clientName)
+      : [...selectedClients, clientName];
+    
+    setSelectedClients(newSelected);
+    applyClientFilter(allData, newSelected);
+    
+    // Save to MongoDB
+    if (user) {
+      setSavingPreferences(true);
+      try {
+        const idToken = await user.getIdToken();
+        await fetch('/api/user/preferences', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ selectedClients: newSelected }),
+        });
+      } catch (err) {
+        console.error('Error saving preferences:', err);
+      } finally {
+        setSavingPreferences(false);
+      }
+    }
+  };
+
+  const handleSelectAll = async () => {
+    const newSelected = selectedClients.length === availableClients.length ? [] : [...availableClients];
+    setSelectedClients(newSelected);
+    applyClientFilter(allData, newSelected);
+    
+    if (user) {
+      setSavingPreferences(true);
+      try {
+        const idToken = await user.getIdToken();
+        await fetch('/api/user/preferences', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ selectedClients: newSelected }),
+        });
+      } catch (err) {
+        console.error('Error saving preferences:', err);
+      } finally {
+        setSavingPreferences(false);
+      }
+    }
+  };
+
+  const handleExportExcel = async () => {
+    if (!user || selectedClients.length === 0) {
+      setError('Please select at least one client to export');
+      return;
+    }
+
+    setExporting(true);
+    try {
+      const idToken = await user.getIdToken();
+      const response = await fetch('/api/excel/export', {
+        headers: {
+          'Authorization': `Bearer ${idToken}`,
+        },
+      });
+
+      if (!response.ok) {
+        throw new Error('Failed to export Excel');
+      }
+
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `bulk-deals-${new Date().toISOString().split('T')[0]}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export Excel');
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -151,7 +315,6 @@ export default function Home() {
     return value || '';
   };
 
-  // Filter data based on search query
   const filteredData = data.filter((item) => {
     if (!searchQuery.trim()) return true;
     
@@ -165,30 +328,114 @@ export default function Home() {
     );
   });
 
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-zinc-50 dark:bg-black flex items-center justify-center">
+        <div className="text-zinc-600 dark:text-zinc-400">Loading...</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-zinc-50 dark:bg-black flex items-center justify-center">
+        <div className="bg-white dark:bg-zinc-900 rounded-lg shadow-sm border border-zinc-200 dark:border-zinc-800 p-8 max-w-md w-full mx-4">
+          <h1 className="text-2xl font-semibold text-black dark:text-zinc-50 mb-4">
+            NSE Bulk Deals Data
+          </h1>
+          <p className="text-sm text-zinc-600 dark:text-zinc-400 mb-6">
+            Please sign in with Google to access bulk deals data
+          </p>
+          <button
+            onClick={handleSignIn}
+            disabled={authLoading}
+            className="w-full px-6 py-3 bg-blue-600 text-white rounded-lg font-medium hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {authLoading ? 'Signing in...' : 'Sign in with Google'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-black py-8 px-4">
       <main className="max-w-7xl mx-auto">
         <div className="bg-white dark:bg-zinc-900 rounded-lg shadow-sm border border-zinc-200 dark:border-zinc-800">
-          <div className="p-6 border-b border-zinc-200 dark:border-zinc-800">
-            <h1 className="text-2xl font-semibold text-black dark:text-zinc-50">
-              NSE Bulk Deals Data
-          </h1>
-            <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-1">
-              Fetch and view bulk deal transactions from NSE
-            </p>
+          <div className="p-6 border-b border-zinc-200 dark:border-zinc-800 flex justify-between items-center">
+            <div>
+              <h1 className="text-2xl font-semibold text-black dark:text-zinc-50">
+                NSE Bulk Deals Data
+              </h1>
+              <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-1">
+                Welcome, {user.displayName || user.email}
+              </p>
+            </div>
+            <button
+              onClick={handleSignOut}
+              className="px-4 py-2 text-sm text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 border border-zinc-300 dark:border-zinc-700 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors"
+            >
+              Sign Out
+            </button>
           </div>
           
-          <div className="p-6 flex flex-col sm:flex-row gap-4">
-            <button
-              onClick={fetchData}
-              disabled={loading}
-              className="px-6 py-3 bg-foreground text-background rounded-lg font-medium hover:bg-zinc-800 dark:hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-            >
-              {loading ? 'Fetching...' : 'Fetch Data'}
-            </button>
-            
+          <div className="p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row gap-4">
+              <button
+                onClick={fetchData}
+                disabled={dataLoading}
+                className="px-6 py-3 bg-foreground text-background rounded-lg font-medium hover:bg-zinc-800 dark:hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                {dataLoading ? 'Fetching...' : 'Fetch Data'}
+              </button>
+              
+              {selectedClients.length > 0 && (
+                <button
+                  onClick={handleExportExcel}
+                  disabled={exporting}
+                  className="px-6 py-3 bg-green-600 text-white rounded-lg font-medium hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                >
+                  {exporting ? 'Exporting...' : 'Export Excel'}
+                </button>
+              )}
+            </div>
+
+            {availableClients.length > 0 && (
+              <div className="border border-zinc-200 dark:border-zinc-700 rounded-lg p-4">
+                <div className="flex justify-between items-center mb-3">
+                  <h3 className="font-semibold text-zinc-900 dark:text-zinc-50">
+                    Select Clients ({selectedClients.length} selected)
+                  </h3>
+                  <button
+                    onClick={handleSelectAll}
+                    className="text-sm text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    {selectedClients.length === availableClients.length ? 'Deselect All' : 'Select All'}
+                  </button>
+                </div>
+                <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                  {availableClients.map((client) => (
+                    <label
+                      key={client}
+                      className="flex items-center space-x-2 p-2 hover:bg-zinc-50 dark:hover:bg-zinc-800 rounded cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedClients.includes(client)}
+                        onChange={() => handleClientToggle(client)}
+                        className="rounded border-zinc-300 dark:border-zinc-700"
+                      />
+                      <span className="text-sm text-zinc-900 dark:text-zinc-100 truncate">
+                        {client}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {data.length > 0 && (
-              <div className="flex-1">
+              <div>
                 <input
                   type="text"
                   placeholder="Search by Symbol, Name, Client Name, Buy/Sell, or Date..."
@@ -250,40 +497,39 @@ export default function Home() {
                     {filteredData.length === 0 ? (
                       <tr>
                         <td colSpan={columns.length} className="px-4 py-8 text-center text-zinc-500 dark:text-zinc-400">
-                          No results found for "{searchQuery}"
+                          No results found {searchQuery ? `for "${searchQuery}"` : ''}
                         </td>
                       </tr>
                     ) : (
                       filteredData.map((row, index) => (
-                      <tr
-                        key={index}
-                        className="hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors"
-                      >
-                      {columns.map((col) => {
-                        const value = row[col.name as keyof BulkDeal];
-                        const displayValue = formatValue(value, col.format);
-                        
-                        // Color code BUY/SELL
-                        let cellClassName = "px-4 py-3 text-sm border-r border-zinc-200 dark:border-zinc-700 last:border-r-0";
-                        if (col.name === 'buySell' && value) {
-                          if (value.toString().toUpperCase() === 'BUY') {
-                            cellClassName += " text-green-600 dark:text-green-400 font-semibold";
-                          } else if (value.toString().toUpperCase() === 'SELL') {
-                            cellClassName += " text-red-600 dark:text-red-400 font-semibold";
-                          } else {
-                            cellClassName += " text-zinc-900 dark:text-zinc-100";
-                          }
-                        } else {
-                          cellClassName += " text-zinc-900 dark:text-zinc-100";
-                        }
-                        
-                        return (
-                          <td key={col.name} className={cellClassName}>
-                            {displayValue}
-                          </td>
-                        );
-                      })}
-                      </tr>
+                        <tr
+                          key={index}
+                          className="hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors"
+                        >
+                          {columns.map((col) => {
+                            const value = row[col.name as keyof BulkDeal];
+                            const displayValue = formatValue(value, col.format);
+                            
+                            let cellClassName = "px-4 py-3 text-sm border-r border-zinc-200 dark:border-zinc-700 last:border-r-0";
+                            if (col.name === 'buySell' && value) {
+                              if (value.toString().toUpperCase() === 'BUY') {
+                                cellClassName += " text-green-600 dark:text-green-400 font-semibold";
+                              } else if (value.toString().toUpperCase() === 'SELL') {
+                                cellClassName += " text-red-600 dark:text-red-400 font-semibold";
+                              } else {
+                                cellClassName += " text-zinc-900 dark:text-zinc-100";
+                              }
+                            } else {
+                              cellClassName += " text-zinc-900 dark:text-zinc-100";
+                            }
+                            
+                            return (
+                              <td key={col.name} className={cellClassName}>
+                                {displayValue}
+                              </td>
+                            );
+                          })}
+                        </tr>
                       ))
                     )}
                   </tbody>
@@ -292,9 +538,15 @@ export default function Home() {
             </div>
           )}
 
-          {!loading && !error && data.length === 0 && (
+          {!dataLoading && !error && data.length === 0 && allData.length === 0 && (
             <div className="px-6 pb-6 text-center text-zinc-500 dark:text-zinc-400">
-              No data fetched yet. Click "Fetch Data" to load bulk deals.
+              Click "Fetch Data" to load bulk deals.
+            </div>
+          )}
+
+          {!dataLoading && allData.length > 0 && data.length === 0 && (
+            <div className="px-6 pb-6 text-center text-zinc-500 dark:text-zinc-400">
+              No data matches your selected clients. Please select clients from the list above.
             </div>
           )}
         </div>
